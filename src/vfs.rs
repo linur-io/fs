@@ -34,6 +34,20 @@ impl Inode {
         fs: Arc<SpinMutex<EasyFileSystem>>,
         block_device: Arc<dyn BlockDevice>,
     ) -> Self {
+        {
+            let mut guard = fs.lock();
+            let id = guard.get_inode_id(block_id, block_offset);
+            guard.inc_open(id);
+        }
+        Self::new_tracked(block_id, block_offset, fs, block_device)
+    }
+    /// Create an inode whose live reference was already recorded under the fs lock
+    pub(crate) fn new_tracked(
+        block_id: u32,
+        block_offset: usize,
+        fs: Arc<SpinMutex<EasyFileSystem>>,
+        block_device: Arc<dyn BlockDevice>,
+    ) -> Self {
         Self {
             block_id: block_id as usize,
             block_offset,
@@ -259,14 +273,15 @@ impl Inode {
     }
     /// Find the inode named `name` under the current directory
     pub fn find(&self, name: &str) -> Option<Arc<Inode>> {
-        let fs = self.fs.lock();
+        let mut fs = self.fs.lock();
         self.read_disk_inode(|disk_inode| {
             if !disk_inode.is_dir() {
                 return None;
             }
             self.find_entry(name, disk_inode).map(|(_, inode_id)| {
+                fs.inc_open(inode_id);
                 let (block_id, block_offset) = fs.get_disk_inode_pos(inode_id);
-                Arc::new(Self::new(
+                Arc::new(Self::new_tracked(
                     block_id,
                     block_offset,
                     self.fs.clone(),
@@ -349,7 +364,8 @@ impl Inode {
                 self.append_entry(disk_inode, "..", parent_id, &mut fs);
             });
         }
-        Ok(Arc::new(Self::new(
+        fs.inc_open(new_inode_id);
+        Ok(Arc::new(Self::new_tracked(
             new_pos.0,
             new_pos.1,
             self.fs.clone(),
@@ -382,10 +398,12 @@ impl Inode {
                 disk_inode.nlink -= 1;
             }
         });
-        if is_dir || nlink == 1 {
+        let unlinked = is_dir || nlink == 1;
+        self.modify_inode_at(pos, |disk_inode| {
+            disk_inode.nlink = if unlinked { 0 } else { disk_inode.nlink - 1 };
+        });
+        if unlinked && !fs.is_open(inode_id) {
             self.free_inode(&mut fs, inode_id);
-        } else {
-            self.modify_inode_at(pos, |disk_inode| disk_inode.nlink -= 1);
         }
         Ok(())
     }
@@ -454,10 +472,9 @@ impl Inode {
             new_dir.modify_disk_inode(|disk_inode| {
                 self.remove_entry(disk_inode, target_index, &mut fs)
             });
-            if target_nlink == 1 {
+            self.modify_inode_at(target_pos, |disk_inode| disk_inode.nlink -= 1);
+            if target_nlink == 1 && !fs.is_open(target_id) {
                 self.free_inode(&mut fs, target_id);
-            } else {
-                self.modify_inode_at(target_pos, |disk_inode| disk_inode.nlink -= 1);
             }
         }
         // removing the target may have moved the old entry, so find it again
@@ -497,5 +514,15 @@ impl Inode {
             is_dir,
             next_offset: offset + DIRENT_SZ,
         })
+    }
+}
+
+impl Drop for Inode {
+    fn drop(&mut self) {
+        let mut fs = self.fs.lock();
+        let inode_id = fs.get_inode_id(self.block_id as u32, self.block_offset);
+        if fs.dec_open(inode_id) && self.read_disk_inode(|disk_inode| disk_inode.nlink == 0) {
+            self.free_inode(&mut fs, inode_id);
+        }
     }
 }

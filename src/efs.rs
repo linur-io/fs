@@ -5,6 +5,7 @@ use super::{
 };
 use crate::BLOCK_SZ;
 use crate::sync::SpinMutex;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 ///An easy file system on block
 pub struct EasyFileSystem {
@@ -17,6 +18,7 @@ pub struct EasyFileSystem {
     inode_area_start_block: u32,
     data_area_start_block: u32,
     data_area_blocks: u32,
+    open_inodes: BTreeMap<u32, usize>,
 }
 
 type DataBlock = [u8; BLOCK_SZ];
@@ -48,6 +50,7 @@ impl EasyFileSystem {
             inode_area_start_block: 1 + inode_bitmap_blocks,
             data_area_start_block: 1 + inode_total_blocks + data_bitmap_blocks,
             data_area_blocks,
+            open_inodes: BTreeMap::new(),
         };
         // clear all blocks
         for i in 0..total_blocks {
@@ -109,17 +112,20 @@ impl EasyFileSystem {
                     inode_area_start_block: 1 + super_block.inode_bitmap_blocks,
                     data_area_start_block: 1 + inode_total_blocks + super_block.data_bitmap_blocks,
                     data_area_blocks: super_block.data_area_blocks,
+                    open_inodes: BTreeMap::new(),
                 };
                 Arc::new(SpinMutex::new(efs))
             })
     }
     /// Get the root inode of the filesystem
     pub fn root_inode(efs: &Arc<SpinMutex<Self>>) -> Inode {
-        let block_device = Arc::clone(&efs.lock().block_device);
-        // acquire efs lock temporarily
-        let (block_id, block_offset) = efs.lock().get_disk_inode_pos(0);
-        // release efs lock
-        Inode::new(block_id, block_offset, Arc::clone(efs), block_device)
+        let (block_id, block_offset, block_device) = {
+            let mut guard = efs.lock();
+            guard.inc_open(0);
+            let (block_id, block_offset) = guard.get_disk_inode_pos(0);
+            (block_id, block_offset, Arc::clone(&guard.block_device))
+        };
+        Inode::new_tracked(block_id, block_offset, Arc::clone(efs), block_device)
     }
     /// Get inode by id
     pub fn get_disk_inode_pos(&self, inode_id: u32) -> (u32, usize) {
@@ -177,5 +183,30 @@ impl EasyFileSystem {
         let inodes_per_block = (BLOCK_SZ / inode_size) as u32;
         (block_id - self.inode_area_start_block) * inodes_per_block
             + (block_offset / inode_size) as u32
+    }
+
+    /// Increment the live-inode reference count for `inode_id`.
+    pub(crate) fn inc_open(&mut self, inode_id: u32) {
+        *self.open_inodes.entry(inode_id).or_insert(0) += 1;
+    }
+
+    /// Decrement the live-inode reference count; returns true when it reaches zero.
+    pub(crate) fn dec_open(&mut self, inode_id: u32) -> bool {
+        let count = self
+            .open_inodes
+            .get_mut(&inode_id)
+            .expect("untracked inode");
+        *count -= 1;
+        if *count == 0 {
+            self.open_inodes.remove(&inode_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether any live `Inode` handle currently references `inode_id`.
+    pub(crate) fn is_open(&self, inode_id: u32) -> bool {
+        self.open_inodes.contains_key(&inode_id)
     }
 }

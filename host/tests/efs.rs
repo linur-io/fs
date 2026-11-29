@@ -395,6 +395,7 @@ fn efs_test() -> std::io::Result<()> {
     // back to the single block of "." and "..", the other three are returned
     let free_shrunk = efs.lock().free_data_blocks();
     assert_eq!(free_shrunk, free_before - 1);
+    drop(reclaim);
     root_inode.remove("reclaim").unwrap();
     let free_end = efs.lock().free_data_blocks();
     assert_eq!(free_end, free_before);
@@ -450,6 +451,24 @@ fn efs_test() -> std::io::Result<()> {
         reads_before,
         "a recently read block stays resident under LRU"
     );
+
+    // Orphan inode: unlinking or overwriting an open file defers freeing its
+    // inode and data blocks until the last live Inode is dropped.
+    let free_before_orphan = efs.lock().free_data_blocks();
+    let orphan = root_inode.create_file("orphan", 0o644, 0, 0).unwrap();
+    let orphan_data = vec![0x6du8; 2 * BLOCK_SZ];
+    assert_eq!(orphan.write_at(0, &orphan_data), orphan_data.len());
+    root_inode.remove("orphan").unwrap();
+    assert!(root_inode.find("orphan").is_none());
+    assert_eq!(orphan.nlink(), 0);
+    assert_eq!(&read_all(&orphan), &orphan_data);
+    assert_eq!(orphan.write_at(0, b"still-open"), 10);
+    let mut head = [0u8; 10];
+    assert_eq!(orphan.read_at(0, &mut head), 10);
+    assert_eq!(&head, b"still-open");
+    assert_eq!(efs.lock().free_data_blocks(), free_before_orphan - 2);
+    drop(orphan);
+    assert_eq!(efs.lock().free_data_blocks(), free_before_orphan);
 
     // Overwriting an open target via rename also defers freeing until drop.
     let old_target = root_inode.create_file("ren_dst", 0o644, 0, 0).unwrap();
