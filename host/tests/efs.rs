@@ -418,5 +418,53 @@ fn efs_test() -> std::io::Result<()> {
     assert_eq!(free_deep_shrunk, free_deep + 5);
     println!("free data blocks: {free_deep} -> {free_deep_shrunk}");
 
+    // Within-bucket LRU: a re-read block moves to the back of its bucket so a
+    // subsequent miss evicts an older block instead.
+    let lru_hot = root_inode.create_file("lru_hot", 0o644, 0, 0).unwrap();
+    let lru_hot_data = vec![0x3cu8; BLOCK_SZ];
+    assert_eq!(lru_hot.write_at(0, &lru_hot_data), BLOCK_SZ);
+    let lru_fill = root_inode.create_file("lru_fill", 0o644, 0, 0).unwrap();
+    let lru_fill_data = vec![0x99u8; 128 * BLOCK_SZ];
+    assert_eq!(lru_fill.write_at(0, &lru_fill_data), lru_fill_data.len());
+    block_cache_sync_all();
+    let mut chunk = vec![0u8; 64 * BLOCK_SZ];
+    // Fill all 64 caches with the first 64 blocks of lru_fill, then load lru_hot.
+    assert_eq!(lru_fill.read_at(0, &mut chunk), 64 * BLOCK_SZ);
+    assert_eq!(&read_all(&lru_hot), &lru_hot_data);
+    // Load 48 fresh blocks (3 per bucket) so lru_hot reaches the front of its bucket.
+    assert_eq!(
+        lru_fill.read_at(64 * BLOCK_SZ, &mut chunk[..48 * BLOCK_SZ]),
+        48 * BLOCK_SZ
+    );
+    // Touch lru_hot so LRU moves it to the back of its bucket.
+    assert_eq!(&read_all(&lru_hot), &lru_hot_data);
+    // Load 16 more fresh blocks (1 per bucket), evicting each bucket's front.
+    assert_eq!(
+        lru_fill.read_at(112 * BLOCK_SZ, &mut chunk[..16 * BLOCK_SZ]),
+        16 * BLOCK_SZ
+    );
+    let (reads_before, _) = counts();
+    assert_eq!(&read_all(&lru_hot), &lru_hot_data);
+    assert_eq!(
+        counts().0,
+        reads_before,
+        "a recently read block stays resident under LRU"
+    );
+
+    // Overwriting an open target via rename also defers freeing until drop.
+    let old_target = root_inode.create_file("ren_dst", 0o644, 0, 0).unwrap();
+    assert_eq!(old_target.write_at(0, b"old-data"), 8);
+    let src = root_inode.create_file("ren_src", 0o644, 0, 0).unwrap();
+    assert_eq!(src.write_at(0, b"new-data"), 8);
+    drop(src);
+    root_inode
+        .rename("ren_src", &root_inode, "ren_dst")
+        .unwrap();
+    assert_eq!(old_target.nlink(), 0);
+    assert_eq!(&read_all(&old_target), b"old-data");
+    drop(old_target);
+    root_inode.remove("ren_dst").unwrap();
+    assert_eq!(efs.lock().free_data_blocks(), free_before_orphan);
+
     Ok(())
 }

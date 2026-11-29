@@ -175,8 +175,14 @@ impl BlockCacheManager {
         block_device: Arc<dyn BlockDevice>,
     ) -> Arc<SpinMutex<BlockCache>> {
         let bucket = block_id % HASH_BUCKETS;
-        if let Some((_, cache)) = self.queues[bucket].iter().find(|(id, _)| *id == block_id) {
-            return Arc::clone(cache);
+        if let Some(index) = self.queues[bucket]
+            .iter()
+            .position(|(id, _)| *id == block_id)
+        {
+            let entry = self.queues[bucket].remove(index).unwrap();
+            let cache = Arc::clone(&entry.1);
+            self.queues[bucket].push_back(entry);
+            return cache;
         }
         if self.len() == BLOCK_CACHE_SIZE {
             self.evict(bucket);
